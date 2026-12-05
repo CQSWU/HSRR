@@ -1,0 +1,131 @@
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Literal, Mapping
+
+import gymnasium as gym
+import numpy as np
+import torch
+from pydantic import Extra
+from sample_factory.algo.utils.rl_utils import prepare_and_normalize_obs
+from sample_factory.algo.utils.tensor_dict import TensorDict
+from sample_factory.model.actor_critic import create_actor_critic
+from sample_factory.model.model_utils import get_rnn_size
+from sample_factory.utils.utils import log
+
+from agents.common import AlgoBase, resolve_device
+from agents.controller import NUM_BRANCHES, SWITCHER_FIELD_SHAPES, switcher_observation_space
+from train_arpe import register_custom_components, validate_config
+
+
+class SwitcherConfig(AlgoBase, extra=Extra.forbid):
+    name: Literal["Switcher"] = "Switcher"
+    path_to_weights: str = "weights/HSRR-Switcher-Final-1B"
+
+
+class Switcher:
+    def __init__(self, cfg: SwitcherConfig):
+        self.cfg = cfg
+        register_custom_components()
+        # Published Switcher uses a fixed feed-forward 128D architecture independent of training recipes.
+        _, flat_config = validate_config(
+            {
+                "name": "Switcher-Inference",
+                "experiment_settings": {
+                    "encoder_custom": "switcher",
+                    "hidden_size": 128,
+                    "nonlinearity": "relu",
+                    "actor_critic_share_weights": True,
+                    "decoder_mlp_layers": [],
+                    "normalize_input": False,
+                    "obs_subtract_mean": 0.0,
+                    "obs_scale": 1.0,
+                    "switcher_initial_ao_probability": 0.1,
+                },
+                "async_ppo": {"use_rnn": False, "recurrence": 1},
+            }
+        )
+        flat_config.normalize_returns = True
+
+        observation_space = gym.spaces.Dict(
+            {
+                **switcher_observation_space().spaces,
+                "switch_allowed": gym.spaces.Box(0.0, 1.0, shape=(1,), dtype=np.float32),
+            }
+        )
+        actor = create_actor_critic(flat_config, observation_space, gym.spaces.Discrete(NUM_BRANCHES))
+        self.device = resolve_device(str(cfg.device).lower())
+        actor.model_to_device(self.device)
+
+        self.checkpoint_path = self._resolve_checkpoint(Path(cfg.path_to_weights) / "checkpoint_p0")
+        checkpoint = torch.load(self.checkpoint_path, map_location=self.device, weights_only=False)
+        actor.load_state_dict(checkpoint["model"])
+        actor.eval()
+        actor.requires_grad_(False)
+
+        self.ppo = actor
+        self.rnn_state_size = get_rnn_size(flat_config)
+        self.after_reset()
+
+    @staticmethod
+    def _resolve_checkpoint(checkpoint_dir) -> Path:
+        directory = Path(checkpoint_dir)
+        candidates = sorted(directory.glob("checkpoint_*")) or sorted(directory.glob("best_*.pth"))
+        if not candidates:
+            raise FileNotFoundError(f"No Switcher checkpoint in {directory}.")
+        path = Path(candidates[-1]).resolve()
+        log.info("Loading Switcher checkpoint: %s", path)
+        return path
+
+    def after_reset(self) -> None:
+        torch.manual_seed(int(self.cfg.seed or 0))
+
+    def choose(self, state: Mapping[str, np.ndarray]) -> np.ndarray:
+        arrays, count = {}, None
+        for key, trailing_shape in SWITCHER_FIELD_SHAPES.items():
+            if key not in state:
+                raise ValueError(f"Switcher state is missing {key!r}.")
+            array = np.asarray(state[key], dtype=np.float32)
+            if array.ndim != len(trailing_shape) + 1 or tuple(array.shape[1:]) != trailing_shape:
+                raise ValueError(f"Switcher field {key!r} expected [N,{trailing_shape}], got {array.shape}.")
+            if count is None:
+                count = len(array)
+            elif len(array) != count:
+                raise ValueError("Switcher state fields have different batches.")
+            if not np.all(np.isfinite(array)):
+                raise ValueError(f"Switcher field {key!r} is non-finite.")
+            arrays[key] = array
+
+        arrays["switch_allowed"] = np.asarray(
+            state.get("switch_allowed", arrays["aoreplan_action"][:, :1] < 0.5), dtype=np.float32
+        )
+        sa = arrays["switch_allowed"]
+        if sa.shape != (count, 1) or not np.all((sa == 0.0) | (sa == 1.0)):
+            raise ValueError("Switcher switch_allowed must be a binary [N,1] mask.")
+        if not count:
+            raise ValueError("Switcher received an empty batch.")
+        if not np.all(arrays["aoreplan_action"][:, 0] == 0.0):
+            raise ValueError("Only non-wait AORePlan states may enter Switcher.")
+
+        with torch.inference_mode():
+            if np.all(sa == 1.0):
+                obs_dict = {
+                    key: torch.from_numpy(np.ascontiguousarray(arrays[key])).to(self.device)
+                    for key in SWITCHER_FIELD_SHAPES
+                }
+                encoded = self.ppo.encoder(obs_dict)
+                decoded = self.ppo.decoder(encoded)
+                _, dist = self.ppo.action_parameterization(decoded)
+                return dist.sample().squeeze(-1).cpu().numpy().astype(np.int64)
+            rnn_states = torch.zeros((count, self.rnn_state_size), dtype=torch.float32, device=self.device)
+            observations = TensorDict(
+                {
+                    key: torch.as_tensor(value, dtype=torch.float32, device=self.device)
+                    for key, value in arrays.items()
+                }
+            )
+            outputs = self.ppo(prepare_and_normalize_obs(self.ppo, observations), rnn_states)
+            return outputs["actions"].cpu().numpy().astype(np.int64)
+
+
+__all__ = ["Switcher", "SwitcherConfig"]
